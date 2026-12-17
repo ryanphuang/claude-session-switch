@@ -19,8 +19,9 @@ Claude Desktop stores local Code sessions in two places on macOS:
 
 Because the `.jsonl` transcripts are already shared globally on your machine, switching a session between accounts only requires moving or copying its `local_*.json` metadata file (and keeping `archived-sessions.idx` in sync).
 
-> **Warning: Do not delete a copied session inside the Claude Desktop UI.**
-> Deleting a session via the Claude Desktop UI deletes the shared `.jsonl` transcript in `~/.claude/projects/`, breaking the session in the other workspace as well. Always use `move` (or `remove`) from this CLI instead.
+> [!WARNING]
+> **Do not delete a copied session inside the Claude Desktop UI.**
+> Both workspaces point to the same `.jsonl` transcript in `~/.claude/projects/`. Deleting the session in one workspace's UI deletes the shared transcript and breaks the session in the other workspace too. Prefer `move` over `copy`, and if you need to remove a duplicate from one sidebar, always use `./switch_sessions.py remove <workspace> ...`.
 
 ## Installation & Setup
 
@@ -81,7 +82,10 @@ If you prefer keeping a session visible in both sidebars, copy it and sync the n
 ./switch_sessions.py sync
 ```
 
-*(Never delete a copied session inside the Claude Desktop UI—use `./switch_sessions.py remove org 1` instead.)*
+> [!WARNING]
+> **Caveats with `copy`:**
+> - **Never delete a copied session in the Claude Desktop UI**—it deletes the shared `.jsonl` transcript for both workspaces. Use `./switch_sessions.py remove <workspace> ...` instead.
+> - **Run `sync` before switching back and sending new messages**—if you forget, check that your latest turns from the other workspace are visible before sending, to avoid stale metadata or branching off an older `lastAssistantUuid`.
 
 ### Example Output
 
