@@ -1,0 +1,9 @@
+{
+  "sessions_root": "~/Library/Application Support/Claude/claude-code-sessions",
+  "projects_root": "~/.claude/projects",
+  "backup_dir": "~/.claude-session-switch-backups",
+  "workspaces": {
+    "personal": "<ACCOUNT_UUID>/<PERSONAL_ORG_UUID>",
+    "org": "<ACCOUNT_UUID>/<ORG_UUID>"
+  }
+}
