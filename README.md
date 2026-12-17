@@ -1,4 +1,4 @@
-# claude-session-switch
+# Claude Session Switch
 
 A zero-dependency Python CLI (`switch_sessions.py`) for safely switching local **Claude Desktop (Code tab)** sessions between accounts/organizations on macOS—for example, moving an active session from a personal account to an organization account when usage runs out, then moving it back later.
 
@@ -138,3 +138,7 @@ python3 -m unittest discover -s tests -v
 ## Disclaimer
 
 This is an unofficial community utility that interacts with Claude Desktop's local session files, whose internal format may change in future app updates. Always comply with your organization's data and IP policies before transferring work sessions between accounts.
+
+## License
+
+[MIT](LICENSE)
