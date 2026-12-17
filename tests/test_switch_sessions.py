@@ -198,6 +198,7 @@ class ManagementTests(unittest.TestCase):
         rc, out_cp = self.run_cli("to-org", "--copy", "1", "-y")
         self.assertEqual(rc, 0)
         self.assertIn("Copied 1 session(s)", out_cp)
+        self.assertIn("do NOT delete this session inside the Claude Desktop UI", out_cp)
         self.assertTrue((self.personal_dir / fn).exists())
         self.assertTrue((self.org_dir / fn).exists())
 

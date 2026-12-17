@@ -875,6 +875,12 @@ def transfer_sessions(
     backup_path = tx.finalize()
     past = "Moved" if mode == "move" else "Copied"
     print(f"\nDone! {past} {len(actionable)} session(s) from '{src_ws}' to '{dst_ws}'.")
+    if mode == "copy":
+        print(
+            "Warning: Both workspaces now share the same .jsonl transcript — "
+            "do NOT delete this session inside the Claude Desktop UI "
+            f"(use './switch_sessions.py remove {dst_ws} ...' instead)."
+        )
     if skipped_newer:
         print(f"Skipped {len(skipped_newer)} session(s) where '{dst_ws}' had a newer version.")
     if skipped_same:
