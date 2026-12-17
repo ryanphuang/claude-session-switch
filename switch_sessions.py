@@ -660,7 +660,10 @@ def cmd_ls(cfg: Config, args: argparse.Namespace) -> None:
     if args.json:
         payload: dict[str, Any] = {}
         for ws in targets:
-            items = filter_sessions(all_lists.get(ws, load_sessions(cfg, ws)), args)
+            ws_sessions = all_lists.get(ws)
+            if ws_sessions is None:
+                ws_sessions = load_sessions(cfg, ws)
+            items = filter_sessions(ws_sessions, args)
             payload[ws] = [dataclasses.asdict(s) | {"path": str(s.path)} for s in items]
         print(json.dumps(payload, indent=2))
         return
@@ -903,8 +906,13 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> None:
     """Sync sessions that exist in both workspaces so the newer side wins."""
     ensure_claude_not_running(force=args.force, dry_run=args.dry_run)
 
+    if bool(args.source) != bool(args.dest):
+        raise SystemExit("Both --from and --to must be provided together when forcing sync direction.")
+
     ws_names = list(cfg.workspaces.keys())
     if args.source and args.dest:
+        if args.source == args.dest:
+            raise SystemExit(f"Source and destination workspace cannot be the same ('{args.source}').")
         ws_a, ws_b = args.source, args.dest
         forced_dir = True
     else:
@@ -936,10 +944,13 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> None:
         ]
 
     actions: list[tuple[Session, Session]] = []  # (src, dst)
+    skipped_newer: list[tuple[Session, Session]] = []
     for fn in common:
         sa, sb = map_a[fn], map_b[fn]
         if forced_dir:
-            if sa.sort_ts != sb.sort_ts or args.overwrite:
+            if sb.sort_ts > sa.sort_ts and not args.overwrite:
+                skipped_newer.append((sa, sb))
+            elif sa.sort_ts != sb.sort_ts or sa.is_archived != sb.is_archived or args.overwrite:
                 actions.append((sa, sb))
         else:
             if sa.sort_ts > sb.sort_ts:
@@ -947,7 +958,7 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> None:
             elif sb.sort_ts > sa.sort_ts:
                 actions.append((sb, sa))
 
-    if not actions:
+    if not actions and not skipped_newer:
         print(f"All {len(common)} shared session(s) between '{ws_a}' and '{ws_b}' are already in sync.")
         return
 
@@ -958,6 +969,15 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> None:
             f"  {src.folder:<20} {truncate(src.title, 40):<40}  "
             f"{src.workspace} ({src.formatted_date(True)}) -> {dst.workspace} ({dst.formatted_date(True)})"
         )
+    for src, dst in skipped_newer:
+        print(
+            f"  {src.folder:<20} {truncate(src.title, 40):<40}  "
+            f"[SKIP: {dst.workspace} is NEWER (pass --overwrite to force)]"
+        )
+
+    if not actions:
+        print("Nothing to do.")
+        return
 
     if args.dry_run:
         print("\nDry run complete — no files were modified.")
@@ -973,12 +993,31 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> None:
         description=f"sync {len(actions)} shared session(s)",
         dry_run=False,
     )
+    archived_changes: dict[str, tuple[list[str], list[str]]] = {}
     for src, dst in actions:
         tx.backup_for_restore(dst.path, f"dst_{dst.workspace}")
         write_session_file(src.path, dst.path, strip_remote_mcp=args.strip_remote_mcp)
+        if src.is_archived != dst.is_archived:
+            add_list, rem_list = archived_changes.setdefault(dst.workspace, ([], []))
+            if src.is_archived:
+                add_list.append(src.session_id)
+            else:
+                rem_list.append(src.session_id)
+
+    for ws_name, (add_ids, rem_ids) in archived_changes.items():
+        update_archived_index(
+            cfg.workspace_dir(ws_name),
+            ws_name,
+            add_ids=add_ids,
+            remove_ids=rem_ids,
+            tx=tx,
+            dry_run=False,
+        )
 
     backup_path = tx.finalize()
     print(f"\nSynced {len(actions)} session(s).")
+    if skipped_newer:
+        print(f"Skipped {len(skipped_newer)} session(s) where destination had a newer version.")
     if backup_path:
         print(f"Undo backup saved at: {backup_path}")
 
@@ -1145,6 +1184,15 @@ def cmd_restore(cfg: Config, args: argparse.Namespace) -> None:
     print("\nRestore complete.")
 
 
+def collapse_home(path: Path) -> str:
+    home = Path.home()
+    try:
+        rel = path.relative_to(home)
+        return "~" if str(rel) == "." else f"~/{rel}"
+    except ValueError:
+        return str(path)
+
+
 def cmd_init(args: argparse.Namespace) -> None:
     cfg_path = find_config_path(args.config)
     sessions_root = Path(args.sessions_root or DEFAULT_SESSIONS_ROOT).expanduser()
@@ -1173,10 +1221,14 @@ def cmd_init(args: argparse.Namespace) -> None:
         for t in titles:
             print(f"       • {t}")
         default_name = existing_aliases.get(rel, "")
-        prompt = f"     Alias name (e.g. personal, org; blank to skip)"
+        prompt = "     Alias name (e.g. personal, org; blank to skip)"
         if default_name:
             prompt += f" [{default_name}]"
-        ans = input(f"{prompt}: ").strip()
+        try:
+            ans = input(f"{prompt}: ").strip()
+        except (EOFError, KeyboardInterrupt):
+            print("\nCancelled.")
+            raise SystemExit(0)
         alias = ans or default_name
         if alias:
             workspaces[alias] = rel
@@ -1186,9 +1238,9 @@ def cmd_init(args: argparse.Namespace) -> None:
         raise SystemExit("No workspaces assigned. Config not written.")
 
     payload = {
-        "sessions_root": str(sessions_root).replace(str(Path.home()), "~", 1),
-        "projects_root": str(projects_root).replace(str(Path.home()), "~", 1),
-        "backup_dir": str(backup_dir).replace(str(Path.home()), "~", 1),
+        "sessions_root": collapse_home(sessions_root),
+        "projects_root": collapse_home(projects_root),
+        "backup_dir": collapse_home(backup_dir),
         "workspaces": workspaces,
     }
     cfg_path.parent.mkdir(parents=True, exist_ok=True)

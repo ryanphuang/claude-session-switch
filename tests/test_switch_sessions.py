@@ -267,6 +267,39 @@ class ManagementTests(unittest.TestCase):
         self.assertTrue((self.personal_dir / "local_33333333-0000-0000-0000-000000000003.json").exists())
         self.assertTrue((self.org_dir / "local_11111111-0000-0000-0000-000000000001.json").exists())
 
+    def test_sync_validation_and_archived_index_sync(self) -> None:
+        # Partial --from without --to must error cleanly
+        rc_bad, out_bad = self.run_cli("sync", "--from", "org")
+        self.assertNotEqual(rc_bad, 0)
+        self.assertIn("Both --from and --to", out_bad)
+
+        # Same source and dest must error cleanly
+        rc_same, out_same = self.run_cli("sync", "--from", "org", "--to", "org")
+        self.assertNotEqual(rc_same, 0)
+        self.assertIn("cannot be the same", out_same)
+
+        # Syncing an archived change updates archived-sessions.idx on destination
+        fn = "local_11111111-0000-0000-0000-000000000001.json"
+        sid = "local_11111111-0000-0000-0000-000000000001"
+        self.run_cli("to-org", "--copy", "1", "-y")
+        org_file = self.org_dir / fn
+        data = json.loads(org_file.read_text(encoding="utf-8"))
+        data["lastActivityAt"] = 1797800000000
+        data["isArchived"] = True
+        org_file.write_text(json.dumps(data), encoding="utf-8")
+
+        rc_sync, _ = self.run_cli("sync", "-y")
+        self.assertEqual(rc_sync, 0)
+        p_idx = json.loads((self.personal_dir / "archived-sessions.idx").read_text(encoding="utf-8"))
+        self.assertIn(sid, p_idx["archived"])
+
+    def test_ls_json_output(self) -> None:
+        rc, out = self.run_cli("ls", "personal", "--json")
+        self.assertEqual(rc, 0)
+        parsed = json.loads(out)
+        self.assertIn("personal", parsed)
+        self.assertEqual(len(parsed["personal"]), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

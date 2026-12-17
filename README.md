@@ -83,6 +83,24 @@ If you prefer keeping a session visible in both sidebars, copy it and sync the n
 
 *(Never delete a copied session inside the Claude Desktop UI—use `./switch_sessions.py remove org 1` instead.)*
 
+### Example Output
+
+```text
+$ ./switch_sessions.py ls personal -n 3
+=== personal (12 total; showing 3) ===
+  #  Last Active  Folder     Title                                             Notes
+------------------------------------------------------------------------------------------
+  1  2026-12-17   my-app     API rate limiting and caching refactor
+  2  2026-12-16   web-ui     Fix dark mode toggle flicker
+  3  2026-12-15   my-app     Product launch checklist                          [archived]
+
+$ ./switch_sessions.py to-org 1 --dry-run
+[DRY RUN] MOVE 1 session(s): personal -> org
+  #1   my-app               API rate limiting and caching refactor        [new in dest]
+
+Dry run complete — no files were modified.
+```
+
 ## Command Reference
 
 Run `./switch_sessions.py <command> -h` for detailed help and examples on any subcommand.
