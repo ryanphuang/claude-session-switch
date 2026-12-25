@@ -24,8 +24,9 @@ Because the `.jsonl` transcripts (and shared `side-session-notes/`) are already 
 Claude Desktop represents spawned side-sessions and forked conversations as separate `local_*.json` files linked to their parent via `spawnedFrom.sessionId` and `forkedFromSessionId`. The CLI is tree-aware:
 
 - **`ls` displays nested conversations as an indented tree** under their parent, with child/nested counts and `[fork]` tags (pass `--flat` for a purely chronological list).
-- **`move`, `copy`, `to-org`, `to-personal`, and `remove` cascade to nested children by default:** selecting a parent automatically includes all of its descendants (children, grandchildren, etc.) so conversation trees stay intact—and `restore latest` undoes the entire tree atomically.
-- **Opt out or exclude branches:** pass `--no-children` to operate only on the explicitly selected session(s), or use `-x <N>` to exclude a specific child branch.
+- **Moving, copying, or removing a parent cascades to its children by default:** selecting a parent in `move`, `copy`, `to-org`, `to-personal`, or `remove` automatically includes all of its nested descendants (children, grandchildren, forks, and archived children), keeps `archived-sessions.idx` in sync, and saves the entire tree in one atomic undo snapshot (`restore latest`).
+- **Moving a sub-branch:** selecting a child session cascades downward to its own descendants without pulling its parent upward, and prints a note identifying the unselected parent.
+- **Opt out or exclude branches:** pass `--no-children` to move/copy/remove only the explicitly selected session(s), or use `-x <#>` to exclude a specific child branch (and its descendants). When children are left behind, the plan prints a warning.
 - **Split-tree detection:** `ls` and `status` highlight any child session whose parent lives in a different workspace (`[parent in <ws>]` / `Split conversation trees`).
 
 > [!WARNING]
@@ -65,9 +66,9 @@ Moving keeps each session in **one** sidebar at a time—no stale duplicates, no
 
 ```bash
 # 1. Check which session number you want (works while Claude Desktop is open)
-./switch_sessions.py ls personal -n 10
+./switch_sessions.py ls -n 10
 
-# 2. Quit Claude Desktop (Cmd+Q), then move session #1 from personal -> org
+# 2. Quit Claude Desktop (Cmd+Q), then move session #1 (and any nested children) personal -> org
 ./switch_sessions.py to-org 1
 
 # 3. Reopen Claude Desktop under your org account and keep working
@@ -98,18 +99,59 @@ If you prefer keeping a session visible in both sidebars, copy it and sync the n
 
 ### Example Output
 
+#### Listing sessions (including nested child trees)
+
 ```text
-$ ./switch_sessions.py ls personal -n 3
-=== personal (12 total; showing 3) ===
+$ ./switch_sessions.py ls personal -n 6
+=== personal (12 total; showing 6) ===
   #  Last Active  Folder     Title                                             Notes
 ------------------------------------------------------------------------------------------
-  1  2026-12-17   my-app     API rate limiting and caching refactor
-  2  2026-12-16   web-ui     Fix dark mode toggle flicker
-  3  2026-12-15   my-app     Product launch checklist                          [archived]
+  1  2026-12-25   my-app     API rate limiting and caching refactor            [2 children, 3 nested]
+  2  2026-12-25   my-app     ├─ Add Redis token bucket middleware              [1 child]
+  3  2026-12-25   my-app     │  └─ Fix burst retry edge case in tests
+  4  2026-12-25   my-app     └─ Benchmark cache hit latency                    [fork]
+  5  2026-12-24   web-ui     Fix dark mode toggle flicker
+  6  2026-12-23   my-app     Product launch checklist                          [archived]
+```
 
+#### Moving a parent session (cascades to nested children by default)
+
+```text
 $ ./switch_sessions.py to-org 1 --dry-run
+[DRY RUN] MOVE 4 session(s): personal -> org (1 selected + 3 nested children)
+  #1   my-app               API rate limiting and caching refactor        [new in dest]
+  #2   my-app               ├─ Add Redis token bucket middleware          [child of #1; new in dest]
+  #3   my-app               │  └─ Fix burst retry edge case in tests      [child of #2; new in dest]
+  #4   my-app               └─ Benchmark cache hit latency                [child of #1; new in dest]
+
+Note: 3 nested child session(s) were automatically included with their parent(s) (pass --no-children to move only selected, or -x <#> to exclude specific branches).
+
+Dry run complete — no files were modified.
+```
+
+#### Moving only the parent (opting out of child cascading)
+
+```text
+$ ./switch_sessions.py to-org 1 --no-children --dry-run
 [DRY RUN] MOVE 1 session(s): personal -> org
   #1   my-app               API rate limiting and caching refactor        [new in dest]
+
+Note: 3 nested child session(s) of selected parent(s) will remain in 'personal'.
+
+Dry run complete — no files were modified.
+```
+
+#### Moving a parent while excluding one child branch
+
+```text
+$ ./switch_sessions.py to-org 1 -x 2 --dry-run
+[DRY RUN] MOVE 2 session(s): personal -> org (1 selected + 1 nested child)
+  #1   my-app               API rate limiting and caching refactor        [new in dest]
+  #4   my-app               └─ Benchmark cache hit latency                [child of #1; new in dest]
+
+Note: 1 nested child session(s) were automatically included with their parent(s) (pass --no-children to move only selected, or -x <#> to exclude specific branches).
+
+Note: 2 nested child session(s) of selected parent(s) will remain in 'personal'.
 
 Dry run complete — no files were modified.
 ```
