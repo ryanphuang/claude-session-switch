@@ -162,6 +162,20 @@ class ManagementTests(unittest.TestCase):
         self.assertIn("Beta bugfix", out)
         self.assertNotIn("missing transcript", out)
 
+    def test_ls_defaults_to_all_workspaces(self) -> None:
+        rc, out = self.run_cli("ls")
+        self.assertEqual(rc, 0)
+        self.assertIn("=== personal (", out)
+        self.assertIn("=== org (", out)
+        self.assertIn("Alpha launch plan", out)
+        self.assertIn("Work proposal", out)
+
+        rc_json, out_json = self.run_cli("ls", "--json")
+        self.assertEqual(rc_json, 0)
+        parsed = json.loads(out_json)
+        self.assertIn("personal", parsed)
+        self.assertIn("org", parsed)
+
     def test_claude_running_blocks_mutation_but_allows_dry_run(self) -> None:
         rc, out = self.run_cli("to-org", "1", "-y", claude_pids=[9999])
         self.assertNotEqual(rc, 0)

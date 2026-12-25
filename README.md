@@ -120,7 +120,7 @@ Run `./switch_sessions.py <command> -h` for detailed help and examples on any su
 
 | Command | Description |
 |---|---|
-| `./switch_sessions.py ls [workspace\|all]` | List sessions newest-first as a tree with canonical numbers (`-f` folder, `-q` search, `-n` limit, `--flat`, `--ids`, `--time`, `--check-transcripts`, `--json`) |
+| `./switch_sessions.py ls [workspace\|all]` | List sessions newest-first as a tree across all workspaces by default, or one workspace (`-f` folder, `-q` search, `-n` limit, `--flat`, `--ids`, `--time`, `--check-transcripts`, `--json`) |
 | `./switch_sessions.py status` | Show Claude Desktop running status, workspace counts, unconfigured UUID folders, duplicate sessions, and split conversation trees |
 | `./switch_sessions.py move <from> <to> [selectors...]` | Move sessions between any two workspace aliases in `config.json` (alias: `mv`) |
 | `./switch_sessions.py copy <from> <to> [selectors...]` | Copy sessions between any two workspace aliases in `config.json` (alias: `cp`) |

@@ -294,12 +294,6 @@ def load_config(explicit: str | None = None) -> Config:
     )
 
 
-def default_workspace(cfg: Config) -> str:
-    if "personal" in cfg.workspaces:
-        return "personal"
-    return next(iter(cfg.workspaces))
-
-
 def claude_desktop_pids() -> list[int]:
     """Return PIDs of running Claude Desktop app processes (macOS)."""
     try:
@@ -929,7 +923,7 @@ def confirm(prompt: str, default_yes: bool = True, assume_yes: bool = False) -> 
 
 
 def cmd_ls(cfg: Config, args: argparse.Namespace) -> None:
-    ws_arg = args.workspace or default_workspace(cfg)
+    ws_arg = args.workspace or "all"
     targets = list(cfg.workspaces.keys()) if ws_arg == "all" else [ws_arg]
 
     all_maps: dict[str, dict[str, Session]] = {}
@@ -1723,13 +1717,13 @@ def build_parser() -> argparse.ArgumentParser:
         ),
         epilog=(
             "Examples:\n"
-            "  ./switch_sessions.py ls                  # list personal workspace\n"
-            "  ./switch_sessions.py ls org              # list org workspace\n"
-            "  ./switch_sessions.py ls all -n 10        # top 10 in each workspace\n"
+            "  ./switch_sessions.py ls                  # list all workspaces\n"
+            "  ./switch_sessions.py ls -n 10            # top 10 in each workspace\n"
+            "  ./switch_sessions.py ls org              # list only org workspace\n"
             "  ./switch_sessions.py ls personal -q App  # search by title/folder/ID"
         ),
     )
-    p_ls.add_argument("workspace", nargs="?", help="Workspace alias (e.g. personal, org) or 'all'. Defaults to personal.")
+    p_ls.add_argument("workspace", nargs="?", help="Workspace alias (e.g. personal, org) or 'all'. Defaults to all.")
     p_ls.add_argument("-f", "--folder", help="Filter by project folder name.")
     p_ls.add_argument("-q", "--query", help="Filter by title, folder, or ID.")
     p_ls.add_argument("-n", "--limit", type=int, help="Maximum number of sessions to show.")
