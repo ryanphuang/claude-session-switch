@@ -119,8 +119,10 @@ class ManagementTests(unittest.TestCase):
         turns: int = 1,
         archived: bool = False,
         remote_mcp: list | None = None,
+        spawned_from: dict | None = None,
+        forked_from: str | None = None,
     ) -> Path:
-        data = {
+        data: dict = {
             "recordKind": "ccd",
             "sessionId": session_id,
             "cliSessionId": cli_id,
@@ -132,6 +134,10 @@ class ManagementTests(unittest.TestCase):
             "isArchived": archived,
             "remoteMcpServersConfig": remote_mcp or [],
         }
+        if spawned_from is not None:
+            data["spawnedFrom"] = spawned_from
+        if forked_from is not None:
+            data["forkedFromSessionId"] = forked_from
         p = ws_dir / f"{session_id}.json"
         p.write_text(json.dumps(data), encoding="utf-8")
         return p
@@ -300,6 +306,263 @@ class ManagementTests(unittest.TestCase):
         parsed = json.loads(out)
         self.assertIn("personal", parsed)
         self.assertEqual(len(parsed["personal"]), 3)
+
+    def _seed_nested_tree(self, ws_dir: Path) -> dict[str, str]:
+        """Create a 3-level nested tree in ws_dir and return logical_name -> session_id."""
+        ids = {
+            "root": "local_aaaa0000-0000-0000-0000-000000000001",
+            "child1": "local_aaaa0000-0000-0000-0000-000000000002",
+            "grandchild": "local_aaaa0000-0000-0000-0000-000000000003",
+            "handoff": "local_aaaa0000-0000-0000-0000-000000000004",
+            "fork": "local_aaaa0000-0000-0000-0000-000000000005",
+        }
+        # Root is slightly older than grandchild so we also verify subtree bubbling.
+        self._write_session(
+            ws_dir,
+            ids["root"],
+            cli_id="cli-tree-root",
+            title="App design and code review",
+            cwd="/Users/test/Software/Paperstroke",
+            ts=1798000000000,
+        )
+        self._write_session(
+            ws_dir,
+            ids["child1"],
+            cli_id="cli-tree-c1",
+            title="Save recognised text",
+            cwd="/Users/test/Software/Paperstroke",
+            ts=1798000010000,
+            spawned_from={"sessionId": ids["root"], "sideSession": True},
+        )
+        self._write_session(
+            ws_dir,
+            ids["grandchild"],
+            cli_id="cli-tree-gc",
+            title="Find Arabic text",
+            cwd="/Users/test/Software/Paperstroke",
+            ts=1798000050000,
+            archived=True,
+            spawned_from={"sessionId": ids["child1"], "sideSession": True},
+        )
+        self._write_session(
+            ws_dir,
+            ids["handoff"],
+            cli_id="cli-tree-ho",
+            title="Make the licence keys",
+            cwd="/Users/test/Software/Paperstroke",
+            ts=1798000020000,
+            spawned_from={"sessionId": ids["root"], "sideSession": True, "handOff": True},
+            forked_from=ids["root"],
+        )
+        self._write_session(
+            ws_dir,
+            ids["fork"],
+            cli_id="cli-tree-fk",
+            title="Standalone fork experiment",
+            cwd="/Users/test/Software/Paperstroke",
+            ts=1798000015000,
+            forked_from=ids["root"],
+        )
+        idx_path = ws_dir / "archived-sessions.idx"
+        if idx_path.exists():
+            idx = json.loads(idx_path.read_text(encoding="utf-8"))
+        else:
+            idx = {"v": 1, "archived": []}
+        idx["archived"].append(ids["grandchild"])
+        idx_path.write_text(json.dumps(idx), encoding="utf-8")
+        return ids
+
+    def test_nested_ls_tree_flat_filter_and_json(self) -> None:
+        ids = self._seed_nested_tree(self.personal_dir)
+
+        rc, out = self.run_cli("ls", "personal")
+        self.assertEqual(rc, 0)
+        # Root bubbles to #1 because its subtree has the newest timestamp
+        self.assertIn("  1  ", out)
+        self.assertIn("App design and code review", out)
+        self.assertIn("3 children, 4 nested", out)
+        self.assertIn("├─ Save recognised text", out)
+        self.assertIn("│  └─ Find Arabic text", out)
+        self.assertIn("├─ Make the licence keys", out)
+        self.assertIn("└─ Standalone fork experiment", out)
+        self.assertIn("fork", out)
+
+        # --flat hides box-drawing prefixes and annotates parent index
+        rc_flat, out_flat = self.run_cli("ls", "personal", "--flat")
+        self.assertEqual(rc_flat, 0)
+        self.assertNotIn("├─", out_flat)
+        self.assertIn("child of #1", out_flat)
+        self.assertIn("child of #2", out_flat)
+
+        # Filtering to a deep child shows its parent index note
+        rc_q, out_q = self.run_cli("ls", "personal", "-q", "Arabic")
+        self.assertEqual(rc_q, 0)
+        self.assertIn("Find Arabic text", out_q)
+        self.assertIn("child of #2", out_q)
+
+        # JSON output includes hierarchy fields
+        rc_json, out_json = self.run_cli("ls", "personal", "--json")
+        self.assertEqual(rc_json, 0)
+        items = {s["session_id"]: s for s in json.loads(out_json)["personal"]}
+        self.assertEqual(items[ids["root"]]["descendant_count"], 4)
+        self.assertEqual(items[ids["root"]]["depth"], 0)
+        self.assertEqual(items[ids["grandchild"]]["parent_id"], ids["child1"])
+        self.assertEqual(items[ids["grandchild"]]["depth"], 2)
+        self.assertEqual(items[ids["fork"]]["relation_kind"], "fork")
+
+    def test_move_parent_cascades_children_and_restores_atomically(self) -> None:
+        ids = self._seed_nested_tree(self.personal_dir)
+
+        rc, out = self.run_cli("to-org", "1", "-y")
+        self.assertEqual(rc, 0)
+        self.assertIn("1 selected + 4 nested children", out)
+        self.assertIn("pass --no-children to move only selected", out)
+        self.assertIn("Moved 5 session(s)", out)
+        for sid in ids.values():
+            self.assertFalse((self.personal_dir / f"{sid}.json").exists())
+            self.assertTrue((self.org_dir / f"{sid}.json").exists())
+
+        # Archived grandchild moved in archived-sessions.idx too
+        p_idx = json.loads((self.personal_dir / "archived-sessions.idx").read_text(encoding="utf-8"))
+        o_idx = json.loads((self.org_dir / "archived-sessions.idx").read_text(encoding="utf-8"))
+        self.assertNotIn(ids["grandchild"], p_idx["archived"])
+        self.assertIn(ids["grandchild"], o_idx["archived"])
+
+        # Single restore undoes the entire tree move
+        rc_res, _ = self.run_cli("restore", "latest", "-y")
+        self.assertEqual(rc_res, 0)
+        for sid in ids.values():
+            self.assertTrue((self.personal_dir / f"{sid}.json").exists())
+            self.assertFalse((self.org_dir / f"{sid}.json").exists())
+        p_idx_after = json.loads((self.personal_dir / "archived-sessions.idx").read_text(encoding="utf-8"))
+        self.assertIn(ids["grandchild"], p_idx_after["archived"])
+
+    def test_move_no_children_splits_tree_and_status_reports_split(self) -> None:
+        ids = self._seed_nested_tree(self.personal_dir)
+
+        rc, out = self.run_cli("to-org", "1", "--no-children", "-y")
+        self.assertEqual(rc, 0)
+        self.assertIn("4 nested child session(s)", out)
+        self.assertIn("will remain in 'personal'", out)
+        self.assertFalse((self.personal_dir / f"{ids['root']}.json").exists())
+        self.assertTrue((self.org_dir / f"{ids['root']}.json").exists())
+        # Children stayed behind
+        self.assertTrue((self.personal_dir / f"{ids['child1']}.json").exists())
+        self.assertTrue((self.personal_dir / f"{ids['grandchild']}.json").exists())
+
+        # `ls personal` flags orphaned children with parent in org
+        rc_ls, out_ls = self.run_cli("ls", "personal")
+        self.assertEqual(rc_ls, 0)
+        self.assertIn("parent in org", out_ls)
+
+        # `status` highlights split conversation trees
+        rc_st, out_st = self.run_cli("status")
+        self.assertEqual(rc_st, 0)
+        self.assertIn("Split conversation trees", out_st)
+        self.assertIn("Save recognised text", out_st)
+        self.assertIn("App design and code review", out_st)
+
+    def test_move_subbranch_and_exclude_subbranch(self) -> None:
+        ids = self._seed_nested_tree(self.personal_dir)
+
+        # Move parent #1 but exclude branch #2 (child1 -> grandchild)
+        rc, out = self.run_cli("to-org", "1", "-x", "2", "-y")
+        self.assertEqual(rc, 0)
+        self.assertIn("Moved 3 session(s)", out)
+        self.assertIn("2 nested child session(s)", out)
+        self.assertTrue((self.org_dir / f"{ids['root']}.json").exists())
+        self.assertTrue((self.org_dir / f"{ids['handoff']}.json").exists())
+        self.assertTrue((self.org_dir / f"{ids['fork']}.json").exists())
+        # Both child1 and its grandchild remained in personal
+        self.assertTrue((self.personal_dir / f"{ids['child1']}.json").exists())
+        self.assertTrue((self.personal_dir / f"{ids['grandchild']}.json").exists())
+
+        # Now move child1 (#1 in personal now) -> cascades to grandchild, notes parent is already in org
+        rc2, out2 = self.run_cli("to-org", "1", "-y")
+        self.assertEqual(rc2, 0)
+        self.assertIn("Moved 2 session(s)", out2)
+        self.assertTrue((self.org_dir / f"{ids['child1']}.json").exists())
+        self.assertTrue((self.org_dir / f"{ids['grandchild']}.json").exists())
+
+    def test_move_child_alone_notes_unselected_parent(self) -> None:
+        ids = self._seed_nested_tree(self.personal_dir)
+        # #2 is child1 (under #1 root, with #3 grandchild)
+        rc, out = self.run_cli("to-org", "2", "--dry-run")
+        self.assertEqual(rc, 0)
+        self.assertIn("MOVE 2 session(s)", out)
+        self.assertIn("is a child of #1", out)
+        self.assertIn("which is not selected", out)
+        # Dry run did not move anything
+        self.assertTrue((self.personal_dir / f"{ids['child1']}.json").exists())
+
+    def test_copy_sync_match_and_remove_cascade(self) -> None:
+        ids = self._seed_nested_tree(self.personal_dir)
+
+        # Copy parent #1 -> copies all 5 sessions
+        rc_cp, out_cp = self.run_cli("to-org", "--copy", "1", "-y")
+        self.assertEqual(rc_cp, 0)
+        self.assertIn("Copied 5 session(s)", out_cp)
+
+        # Advance grandchild in org
+        gc_org = self.org_dir / f"{ids['grandchild']}.json"
+        data = json.loads(gc_org.read_text(encoding="utf-8"))
+        data["lastActivityAt"] = 1799000000000
+        data["completedTurns"] = 42
+        gc_org.write_text(json.dumps(data), encoding="utf-8")
+
+        # `sync -m "App design"` cascades to shared descendant grandchild
+        rc_sync, out_sync = self.run_cli("sync", "-m", "App design", "-y")
+        self.assertEqual(rc_sync, 0)
+        self.assertIn("Synced 1 session(s).", out_sync)
+        gc_personal = json.loads((self.personal_dir / f"{ids['grandchild']}.json").read_text(encoding="utf-8"))
+        self.assertEqual(gc_personal["completedTurns"], 42)
+
+        # `remove org 1` cascades to all 5 sessions in org
+        rc_rm, out_rm = self.run_cli("remove", "org", "1", "-y")
+        self.assertEqual(rc_rm, 0)
+        self.assertIn("Removed 5 session(s)", out_rm)
+        for sid in ids.values():
+            self.assertFalse((self.org_dir / f"{sid}.json").exists())
+            self.assertTrue((self.personal_dir / f"{sid}.json").exists())
+
+    def test_cycle_and_missing_parent_are_safe(self) -> None:
+        id_a = "local_cccc0000-0000-0000-0000-000000000001"
+        id_b = "local_cccc0000-0000-0000-0000-000000000002"
+        id_orphan = "local_cccc0000-0000-0000-0000-000000000003"
+        self._write_session(
+            self.personal_dir,
+            id_a,
+            cli_id="cli-cyc-a",
+            title="Cycle A",
+            cwd="/Users/test/Software/Cycle",
+            ts=1798500000000,
+            spawned_from={"sessionId": id_b},
+        )
+        self._write_session(
+            self.personal_dir,
+            id_b,
+            cli_id="cli-cyc-b",
+            title="Cycle B",
+            cwd="/Users/test/Software/Cycle",
+            ts=1798400000000,
+            spawned_from={"sessionId": id_a},
+        )
+        self._write_session(
+            self.personal_dir,
+            id_orphan,
+            cli_id="cli-orphan",
+            title="Orphaned child",
+            cwd="/Users/test/Software/Cycle",
+            ts=1798300000000,
+            spawned_from={"sessionId": "local_deadbeef-0000-0000-0000-000000000000"},
+        )
+
+        rc, out = self.run_cli("ls", "personal")
+        self.assertEqual(rc, 0)
+        self.assertIn("Cycle A", out)
+        self.assertIn("Cycle B", out)
+        self.assertIn("Orphaned child", out)
+        self.assertIn("parent missing", out)
 
 
 if __name__ == "__main__":

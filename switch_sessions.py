@@ -48,7 +48,7 @@ class Config:
 
 @dataclasses.dataclass
 class Session:
-    index: int  # 1-based canonical index within workspace (newest first)
+    index: int  # 1-based canonical index within workspace (tree-ordered, newest first)
     workspace: str
     filename: str
     path: Path
@@ -62,6 +62,11 @@ class Session:
     completed_turns: int
     is_archived: bool
     has_remote_mcp: bool
+    parent_id: str = ""
+    relation_kind: str = ""  # "", "spawned", or "fork"
+    depth: int = 0
+    child_ids: list[str] = dataclasses.field(default_factory=list)
+    descendant_count: int = 0
     parse_error: str | None = None
 
     @property
@@ -73,6 +78,174 @@ class Session:
             return "unknown"
         fmt = "%Y-%m-%d %H:%M" if with_time else "%Y-%m-%d"
         return dt.datetime.fromtimestamp(self.sort_ts / 1000).strftime(fmt)
+
+
+def extract_parent_relation(data: dict[str, Any]) -> tuple[str, str]:
+    """Extract (parent_session_id, relation_kind) from Claude Desktop session JSON.
+
+    Claude Desktop links nested conversations via:
+    - spawnedFrom.sessionId (spawned side-sessions; may also have handOff=True)
+    - forkedFromSessionId (forked conversations)
+    """
+    spawned = data.get("spawnedFrom")
+    spawned_id = ""
+    is_handoff = False
+    if isinstance(spawned, dict):
+        sid = spawned.get("sessionId")
+        if isinstance(sid, str):
+            spawned_id = sid.strip()
+        is_handoff = bool(spawned.get("handOff", False))
+    elif isinstance(spawned, str):
+        spawned_id = spawned.strip()
+
+    forked_raw = data.get("forkedFromSessionId")
+    forked_id = forked_raw.strip() if isinstance(forked_raw, str) else ""
+
+    if spawned_id:
+        kind = "fork" if (forked_id or is_handoff) else "spawned"
+        return spawned_id, kind
+    if forked_id:
+        return forked_id, "fork"
+    return "", ""
+
+
+def organize_session_tree(sessions: list[Session]) -> list[Session]:
+    """Build cycle-safe parent/child links and return sessions in canonical tree order.
+
+    Roots and sibling groups are ordered by most recent activity in their subtree
+    (newest first, then filename). When no sessions are nested, this order is
+    identical to a flat newest-first sort.
+    """
+    sessions.sort(key=lambda s: (-s.sort_ts, s.filename))
+    by_id: dict[str, Session] = {s.session_id: s for s in sessions}
+    children_map: dict[str, list[Session]] = {s.session_id: [] for s in sessions}
+    in_ws_parent: dict[str, str] = {}
+
+    for s in sessions:
+        pid = s.parent_id
+        if not pid or pid == s.session_id or pid not in by_id:
+            continue
+        # Guard against cycles in malformed metadata.
+        cur = pid
+        seen = {s.session_id}
+        is_cycle = False
+        while cur in in_ws_parent:
+            if cur in seen:
+                is_cycle = True
+                break
+            seen.add(cur)
+            cur = in_ws_parent[cur]
+        if cur in seen:
+            is_cycle = True
+        if not is_cycle:
+            in_ws_parent[s.session_id] = pid
+            children_map[pid].append(s)
+
+    subtree_max_ts: dict[str, int] = {}
+
+    def compute_stats(sid: str) -> tuple[int, int]:
+        node = by_id[sid]
+        best_ts = node.sort_ts
+        desc_cnt = 0
+        for ch in children_map[sid]:
+            ch_ts, ch_desc = compute_stats(ch.session_id)
+            if ch_ts > best_ts:
+                best_ts = ch_ts
+            desc_cnt += 1 + ch_desc
+        subtree_max_ts[sid] = best_ts
+        node.descendant_count = desc_cnt
+        return best_ts, desc_cnt
+
+    roots = [s for s in sessions if s.session_id not in in_ws_parent]
+    for r in roots:
+        compute_stats(r.session_id)
+
+    ordered: list[Session] = []
+
+    def visit(node: Session, depth: int) -> None:
+        node.depth = depth
+        kids = sorted(
+            children_map[node.session_id],
+            key=lambda c: (-subtree_max_ts[c.session_id], -c.sort_ts, c.filename),
+        )
+        node.child_ids = [c.session_id for c in kids]
+        ordered.append(node)
+        for k in kids:
+            visit(k, depth + 1)
+
+    roots.sort(key=lambda r: (-subtree_max_ts[r.session_id], -r.sort_ts, r.filename))
+    for r in roots:
+        visit(r, 0)
+
+    for i, s in enumerate(ordered, 1):
+        s.index = i
+    return ordered
+
+
+def collect_descendants(
+    roots: Iterable[Session],
+    by_id: dict[str, Session],
+) -> list[Session]:
+    """Return all descendants of `roots` in tree pre-order (excluding roots themselves)."""
+    out: list[Session] = []
+    seen: set[str] = {r.session_id for r in roots}
+
+    def walk(node: Session) -> None:
+        for cid in node.child_ids:
+            if cid in seen or cid not in by_id:
+                continue
+            seen.add(cid)
+            child = by_id[cid]
+            out.append(child)
+            walk(child)
+
+    for r in roots:
+        walk(r)
+    return out
+
+
+def build_tree_prefixes(
+    displayed: Sequence[Session],
+    flat: bool = False,
+) -> dict[str, str]:
+    """Compute box-drawing prefixes for a list of displayed sessions."""
+    if flat or not displayed:
+        return {s.session_id: "" for s in displayed}
+
+    displayed_ids = {s.session_id for s in displayed}
+    order_pos = {s.session_id: i for i, s in enumerate(displayed)}
+
+    # Group displayed sessions by their immediate parent if that parent is also displayed.
+    disp_children: dict[str, list[Session]] = {s.session_id: [] for s in displayed}
+    disp_roots: list[Session] = []
+    for s in displayed:
+        if s.parent_id and s.parent_id in displayed_ids and s.parent_id != s.session_id:
+            disp_children[s.parent_id].append(s)
+        else:
+            disp_roots.append(s)
+
+    prefixes: dict[str, str] = {}
+
+    def walk(node: Session, ancestor_has_more: list[bool], is_root: bool, is_last: bool) -> None:
+        if is_root:
+            prefixes[node.session_id] = ""
+        else:
+            lead = "".join("│  " if has_more else "   " for has_more in ancestor_has_more)
+            branch = "└─ " if is_last else "├─ "
+            prefixes[node.session_id] = lead + branch
+
+        kids = sorted(disp_children[node.session_id], key=lambda c: order_pos[c.session_id])
+        next_anc = ancestor_has_more if is_root else [*ancestor_has_more, not is_last]
+        for i, k in enumerate(kids):
+            walk(k, next_anc, is_root=False, is_last=(i == len(kids) - 1))
+
+    for r in disp_roots:
+        walk(r, [], is_root=True, is_last=True)
+
+    # Fallback for any session involved in an unexpected cycle among displayed rows.
+    for s in displayed:
+        prefixes.setdefault(s.session_id, "")
+    return prefixes
 
 
 def script_dir() -> Path:
@@ -222,6 +395,7 @@ def load_sessions(cfg: Config, workspace: str) -> list[Session]:
 
         cwd = str(data.get("cwd") or "")
         folder = os.path.basename(cwd.rstrip("/")) if cwd else "(no folder)"
+        parent_id, relation_kind = extract_parent_relation(data)
         sessions.append(
             Session(
                 index=0,
@@ -238,14 +412,12 @@ def load_sessions(cfg: Config, workspace: str) -> list[Session]:
                 completed_turns=int(data.get("completedTurns") or 0),
                 is_archived=bool(data.get("isArchived", False)),
                 has_remote_mcp=bool(data.get("remoteMcpServersConfig")),
+                parent_id=parent_id,
+                relation_kind=relation_kind,
             )
         )
 
-    # Deterministic canonical sort: newest activity first, then filename.
-    sessions.sort(key=lambda s: (-s.sort_ts, s.filename))
-    for i, s in enumerate(sessions, 1):
-        s.index = i
-    return sessions
+    return organize_session_tree(sessions)
 
 
 def discover_session_dirs(sessions_root: Path) -> list[tuple[str, Path, int, list[str]]]:
@@ -353,11 +525,20 @@ def resolve_selection(
     folder: str | None = None,
     select_all: bool = False,
     exclude: Sequence[str] = (),
+    include_children: bool = True,
     interactive_title: str | None = None,
     other_maps: dict[str, dict[str, Session]] | None = None,
-) -> list[Session]:
+) -> tuple[list[Session], set[str]]:
+    """Resolve user selectors into (selected_sessions, auto_included_filenames).
+
+    When `include_children` is True, selecting a parent automatically cascades to
+    all of its nested descendants (and excluding a parent via `exclude` likewise
+    excludes its descendants).
+    """
     if not sessions:
         raise SystemExit("No sessions found in the source workspace.")
+
+    by_id = {s.session_id: s for s in sessions}
 
     has_explicit = bool(selectors or match or folder or select_all)
     if not has_explicit:
@@ -370,6 +551,7 @@ def resolve_selection(
             other_maps=other_maps or {},
             show_ids=False,
             with_time=False,
+            all_by_id=by_id,
         )
         prompt = interactive_title or "Select sessions (e.g. 1, 2-4, a=all, q=cancel): "
         try:
@@ -385,17 +567,17 @@ def resolve_selection(
         else:
             selectors = raw.split()
 
-    selected: list[Session] = []
-    seen: set[str] = set()
+    explicit: list[Session] = []
+    seen_explicit: set[str] = set()
 
-    def add(items: Iterable[Session]) -> None:
+    def add_explicit(items: Iterable[Session]) -> None:
         for s in items:
-            if s.filename not in seen:
-                seen.add(s.filename)
-                selected.append(s)
+            if s.filename not in seen_explicit:
+                seen_explicit.add(s.filename)
+                explicit.append(s)
 
     if select_all:
-        add(sessions)
+        add_explicit(sessions)
 
     if match:
         q = match.lower()
@@ -406,29 +588,87 @@ def resolve_selection(
         ]
         if not matched:
             raise SystemExit(f"No sessions matched --match '{match}'.")
-        add(matched)
+        add_explicit(matched)
 
     if folder:
         f = folder.lower()
         matched = [s for s in sessions if f in s.folder.lower() or f in s.cwd.lower()]
         if not matched:
             raise SystemExit(f"No sessions matched --folder '{folder}'.")
-        add(matched)
+        add_explicit(matched)
 
     for tok in selectors:
-        add(expand_token(tok, sessions))
+        add_explicit(expand_token(tok, sessions))
+
+    selected: list[Session] = list(explicit)
+    seen: set[str] = set(seen_explicit)
+    auto_included: set[str] = set()
+
+    if include_children:
+        for desc in collect_descendants(explicit, by_id):
+            if desc.filename not in seen:
+                seen.add(desc.filename)
+                selected.append(desc)
+                auto_included.add(desc.filename)
 
     if exclude:
+        excluded_roots: list[Session] = []
         excluded_names: set[str] = set()
         for tok in exclude:
             for s in expand_token(tok, sessions):
-                excluded_names.add(s.filename)
+                if s.filename not in excluded_names:
+                    excluded_names.add(s.filename)
+                    excluded_roots.append(s)
+        if include_children:
+            for desc in collect_descendants(excluded_roots, by_id):
+                excluded_names.add(desc.filename)
         selected = [s for s in selected if s.filename not in excluded_names]
+        auto_included -= excluded_names
 
     if not selected:
         raise SystemExit("Selection is empty after applying filters/exclusions.")
 
-    return selected
+    # Canonical tree order keeps parents directly above their nested children.
+    selected.sort(key=lambda s: s.index)
+    return selected, auto_included
+
+
+def print_tree_split_notes(
+    selected: Sequence[Session],
+    src_by_id: dict[str, Session],
+    src_ws: str,
+    dst_ws: str | None = None,
+    dst_by_id: dict[str, Session] | None = None,
+) -> None:
+    """Warn when a selection leaves nested children behind or splits from an unselected parent."""
+    selected_ids = {s.session_id for s in selected}
+
+    left_behind: list[Session] = []
+    seen_left: set[str] = set()
+    for desc in collect_descendants(selected, src_by_id):
+        if desc.session_id not in selected_ids and desc.session_id not in seen_left:
+            seen_left.add(desc.session_id)
+            left_behind.append(desc)
+
+    if left_behind:
+        print(
+            f"\nNote: {len(left_behind)} nested child session(s) of selected parent(s) "
+            f"will remain in '{src_ws}'."
+        )
+
+    for s in selected:
+        if s.parent_id and s.parent_id in src_by_id and s.parent_id not in selected_ids:
+            parent = src_by_id[s.parent_id]
+            if dst_by_id is not None and dst_ws is not None and s.parent_id in dst_by_id:
+                print(
+                    f"Note: #{s.index} ({truncate(s.title, 36)!r}) is a child of "
+                    f"#{parent.index} (already present in '{dst_ws}')."
+                )
+            else:
+                print(
+                    f"Note: #{s.index} ({truncate(s.title, 36)!r}) is a child of "
+                    f"#{parent.index} ({truncate(parent.title, 36)!r}), which is not selected."
+                )
 
 
 def truncate(text: str, width: int) -> str:
@@ -443,6 +683,9 @@ def format_cross_flags(
     s: Session,
     other_maps: dict[str, dict[str, Session]],
     transcripts: dict[str, Path] | None = None,
+    all_by_id: dict[str, Session] | None = None,
+    displayed_ids: set[str] | None = None,
+    flat: bool = False,
 ) -> str:
     flags: list[str] = []
     for other_ws, mapping in other_maps.items():
@@ -456,6 +699,36 @@ def format_cross_flags(
                 flags.append(f"also in {other_ws}: {s.workspace} newer")
             else:
                 flags.append(f"also in {other_ws}")
+
+    if s.descendant_count > 0:
+        direct = len(s.child_ids)
+        noun = "child" if direct == 1 else "children"
+        if s.descendant_count == direct:
+            flags.append(f"{direct} {noun}")
+        else:
+            flags.append(f"{direct} {noun}, {s.descendant_count} nested")
+
+    if s.relation_kind == "fork":
+        flags.append("fork")
+
+    if s.parent_id:
+        if all_by_id is not None and s.parent_id in all_by_id:
+            if flat or (displayed_ids is not None and s.parent_id not in displayed_ids):
+                flags.append(f"child of #{all_by_id[s.parent_id].index}")
+        else:
+            # Parent is not in this workspace; check if it lives in another workspace.
+            parent_ws: list[str] = []
+            parent_fn = f"{s.parent_id}.json"
+            for other_ws, mapping in other_maps.items():
+                if other_ws == s.workspace:
+                    continue
+                if parent_fn in mapping or any(p.session_id == s.parent_id for p in mapping.values()):
+                    parent_ws.append(other_ws)
+            if parent_ws:
+                flags.append(f"parent in {', '.join(parent_ws)}")
+            elif all_by_id is not None:
+                flags.append("parent missing")
+
     if s.is_archived:
         flags.append("archived")
     if transcripts is not None and s.cli_session_id and s.cli_session_id not in transcripts:
@@ -469,10 +742,15 @@ def print_session_table(
     transcripts: dict[str, Path] | None = None,
     show_ids: bool = False,
     with_time: bool = False,
+    all_by_id: dict[str, Session] | None = None,
+    flat: bool = False,
 ) -> None:
     if not sessions:
         print("(no matching sessions)")
         return
+
+    prefixes = build_tree_prefixes(sessions, flat=flat)
+    displayed_ids = {s.session_id for s in sessions}
 
     date_w = 16 if with_time else 10
     folder_w = min(24, max(6, max(len(s.folder) for s in sessions)))
@@ -488,8 +766,16 @@ def print_session_table(
     for s in sessions:
         date_str = s.formatted_date(with_time=with_time)
         folder_str = truncate(s.folder, folder_w)
-        title_str = truncate(s.title, title_w)
-        notes = format_cross_flags(s, other_maps, transcripts)
+        prefix = prefixes.get(s.session_id, "")
+        title_str = truncate(prefix + s.title, title_w)
+        notes = format_cross_flags(
+            s,
+            other_maps,
+            transcripts,
+            all_by_id=all_by_id,
+            displayed_ids=displayed_ids,
+            flat=flat,
+        )
         line = f"{s.index:>3}  {date_str:<{date_w}}  {folder_str:<{folder_w}}  {title_str:<{title_w}}"
         if show_ids:
             line += f"  {s.filename:<47}"
@@ -675,6 +961,8 @@ def cmd_ls(cfg: Config, args: argparse.Namespace) -> None:
         if sessions is None:
             sessions = load_sessions(cfg, ws)
         filtered = filter_sessions(sessions, args)
+        if args.flat:
+            filtered.sort(key=lambda s: (-s.sort_ts, s.filename))
         shown = filtered[: args.limit] if args.limit else filtered
         print(f"=== {ws} ({len(sessions)} total; showing {len(shown)}) ===")
         print_session_table(
@@ -683,6 +971,8 @@ def cmd_ls(cfg: Config, args: argparse.Namespace) -> None:
             transcripts=transcripts,
             show_ids=args.ids,
             with_time=args.time,
+            all_by_id={s.session_id: s for s in sessions},
+            flat=args.flat,
         )
 
 
@@ -762,6 +1052,32 @@ def cmd_status(cfg: Config, _args: argparse.Namespace) -> None:
     else:
         print("\nNo duplicate sessions across workspaces.")
 
+    # Report split trees (child in one workspace, parent only in another workspace)
+    ws_id_maps: dict[str, dict[str, Session]] = {
+        ws: {s.session_id: s for s in sess_list} for ws, sess_list in loaded.items()
+    }
+    splits: list[tuple[Session, Session]] = []
+    for ws, sess_list in loaded.items():
+        local_ids = ws_id_maps[ws]
+        for s in sess_list:
+            if not s.parent_id or s.parent_id in local_ids:
+                continue
+            for other_ws, other_ids in ws_id_maps.items():
+                if other_ws == ws:
+                    continue
+                parent = other_ids.get(s.parent_id)
+                if parent is not None:
+                    splits.append((s, parent))
+                    break
+
+    if splits:
+        print(f"\nSplit conversation trees (child and parent in different workspaces) ({len(splits)}):")
+        for child, parent in sorted(splits, key=lambda pair: -pair[0].sort_ts):
+            print(
+                f"  - {child.folder} / {truncate(child.title, 36)} (in {child.workspace}) "
+                f"-> parent: {truncate(parent.title, 36)} (in {parent.workspace})"
+            )
+
 
 def transfer_sessions(
     cfg: Config,
@@ -777,17 +1093,26 @@ def transfer_sessions(
 
     src_sessions = load_sessions(cfg, src_ws)
     dst_sessions = load_sessions(cfg, dst_ws)
+    src_by_id = {s.session_id: s for s in src_sessions}
     dst_map = {s.filename: s for s in dst_sessions}
+    dst_by_id = {s.session_id: s for s in dst_sessions}
     other_maps = {dst_ws: dst_map}
 
-    selected = resolve_selection(
+    include_children = not getattr(args, "no_children", False)
+    has_nested = any(s.descendant_count > 0 for s in src_sessions)
+    nested_hint = "selecting a parent also includes its nested children; " if (include_children and has_nested) else ""
+    selected, auto_included = resolve_selection(
         src_sessions,
         selectors=args.selectors,
         match=args.match,
         folder=args.folder,
         select_all=args.all,
         exclude=args.exclude or (),
-        interactive_title=f"Select sessions from '{src_ws}' to {mode} -> '{dst_ws}' (e.g. 1, 2-4, a=all, q=cancel): ",
+        include_children=include_children,
+        interactive_title=(
+            f"Select sessions from '{src_ws}' to {mode} -> '{dst_ws}' "
+            f"({nested_hint}e.g. 1, 2-4, a=all, q=cancel): "
+        ),
         other_maps=other_maps,
     )
 
@@ -809,15 +1134,39 @@ def transfer_sessions(
 
     verb = "MOVE" if mode == "move" else "COPY"
     prefix = "[DRY RUN] " if args.dry_run else ""
-    print(f"{prefix}{verb} {len(actionable)} session(s): {src_ws} -> {dst_ws}")
+    auto_count = len(auto_included)
+    explicit_count = len(selected) - auto_count
+    cascade_note = (
+        f" ({explicit_count} selected + {auto_count} nested child{'ren' if auto_count != 1 else ''})"
+        if auto_count
+        else ""
+    )
+    print(f"{prefix}{verb} {len(actionable)} session(s): {src_ws} -> {dst_ws}{cascade_note}")
+
+    tree_prefixes = build_tree_prefixes(selected)
     for s, st in plan:
-        tag = {
-            "create": "new in dest",
-            "update": "overwrite older dest (backed up)",
-            "skip_newer": f"SKIP: {dst_ws} copy is NEWER (pass --overwrite to force)",
-            "same": "SKIP: already identical in dest (pass --overwrite to force)",
-        }[st]
-        print(f"  #{s.index:<3} {s.folder:<20} {truncate(s.title, 44):<44}  [{tag}]")
+        tag_parts: list[str] = []
+        if s.filename in auto_included and s.parent_id in src_by_id:
+            tag_parts.append(f"child of #{src_by_id[s.parent_id].index}")
+        if s.is_archived:
+            tag_parts.append("archived")
+        tag_parts.append(
+            {
+                "create": "new in dest",
+                "update": "overwrite older dest (backed up)",
+                "skip_newer": f"SKIP: {dst_ws} copy is NEWER (pass --overwrite to force)",
+                "same": "SKIP: already identical in dest (pass --overwrite to force)",
+            }[st]
+        )
+        tprefix = tree_prefixes.get(s.session_id, "")
+        print(f"  #{s.index:<3} {s.folder:<20} {truncate(tprefix + s.title, 44):<44}  [{'; '.join(tag_parts)}]")
+
+    if auto_count:
+        print(
+            f"\nNote: {auto_count} nested child session(s) were automatically included with their parent(s) "
+            f"(pass --no-children to {mode} only selected, or -x <#> to exclude specific branches)."
+        )
+    print_tree_split_notes(selected, src_by_id, src_ws, dst_ws=dst_ws, dst_by_id=dst_by_id)
 
     if not actionable:
         print("Nothing to do.")
@@ -930,24 +1279,40 @@ def cmd_sync(cfg: Config, args: argparse.Namespace) -> None:
             raise SystemExit("Need at least two configured workspaces to sync.")
         forced_dir = False
 
-    map_a = {s.filename: s for s in load_sessions(cfg, ws_a)}
-    map_b = {s.filename: s for s in load_sessions(cfg, ws_b)}
-    common = sorted(set(map_a) & set(map_b))
+    list_a = load_sessions(cfg, ws_a)
+    list_b = load_sessions(cfg, ws_b)
+    map_a = {s.filename: s for s in list_a}
+    map_b = {s.filename: s for s in list_b}
+    common_set = set(map_a) & set(map_b)
+    common = [s.filename for s in list_a if s.filename in common_set]
 
     if not common:
         print(f"No sessions exist in both '{ws_a}' and '{ws_b}'. Nothing to sync.")
         return
 
-    # Optional query filter
+    # Optional query filter (cascades to shared descendants unless --no-children)
     if args.match:
         q = args.match.lower()
-        common = [
+        matched_fns = [
             fn
             for fn in common
             if q in map_a[fn].title.lower()
             or q in map_b[fn].title.lower()
             or q in map_a[fn].folder.lower()
         ]
+        if not getattr(args, "no_children", False) and matched_fns:
+            by_id_a = {s.session_id: s for s in list_a}
+            by_id_b = {s.session_id: s for s in list_b}
+            expanded = set(matched_fns)
+            for desc in collect_descendants([map_a[fn] for fn in matched_fns], by_id_a):
+                if desc.filename in common_set:
+                    expanded.add(desc.filename)
+            for desc in collect_descendants([map_b[fn] for fn in matched_fns], by_id_b):
+                if desc.filename in common_set:
+                    expanded.add(desc.filename)
+            common = [fn for fn in common if fn in expanded]
+        else:
+            common = matched_fns
 
     actions: list[tuple[Session, Session]] = []  # (src, dst)
     skipped_newer: list[tuple[Session, Session]] = []
@@ -1034,34 +1399,61 @@ def cmd_remove(cfg: Config, args: argparse.Namespace) -> None:
 
     ws = args.workspace
     sessions = load_sessions(cfg, ws)
+    src_by_id = {s.session_id: s for s in sessions}
     other_maps = {
         other: {s.filename: s for s in load_sessions(cfg, other)}
         for other in cfg.workspaces
         if other != ws and cfg.workspace_dir(other).exists()
     }
 
-    selected = resolve_selection(
+    include_children = not getattr(args, "no_children", False)
+    has_nested = any(s.descendant_count > 0 for s in sessions)
+    nested_hint = "selecting a parent also includes its nested children; " if (include_children and has_nested) else ""
+    selected, auto_included = resolve_selection(
         sessions,
         selectors=args.selectors,
         match=args.match,
         folder=args.folder,
         select_all=args.all,
         exclude=args.exclude or (),
-        interactive_title=f"Select sessions to REMOVE from '{ws}' sidebar (backed up, transcripts untouched): ",
+        include_children=include_children,
+        interactive_title=(
+            f"Select sessions to REMOVE from '{ws}' sidebar "
+            f"({nested_hint}backed up, transcripts untouched): "
+        ),
         other_maps=other_maps,
     )
 
     prefix = "[DRY RUN] " if args.dry_run else ""
-    print(f"{prefix}REMOVE {len(selected)} session(s) from '{ws}' sidebar (shared .jsonl transcripts untouched):")
+    auto_count = len(auto_included)
+    explicit_count = len(selected) - auto_count
+    cascade_note = (
+        f" ({explicit_count} selected + {auto_count} nested child{'ren' if auto_count != 1 else ''})"
+        if auto_count
+        else ""
+    )
+    print(f"{prefix}REMOVE {len(selected)} session(s) from '{ws}' sidebar{cascade_note} (shared .jsonl transcripts untouched):")
+    tree_prefixes = build_tree_prefixes(selected)
     only_here = 0
     for s in selected:
         in_others = [o for o, m in other_maps.items() if s.filename in m]
+        note_parts: list[str] = []
+        if s.filename in auto_included and s.parent_id in src_by_id:
+            note_parts.append(f"child of #{src_by_id[s.parent_id].index}")
         if in_others:
-            note = f"copy exists in: {', '.join(in_others)}"
+            note_parts.append(f"copy exists in: {', '.join(in_others)}")
         else:
             only_here += 1
-            note = "WARNING: only in this workspace (still backed up)"
-        print(f"  #{s.index:<3} {s.folder:<20} {truncate(s.title, 44):<44}  [{note}]")
+            note_parts.append("WARNING: only in this workspace (still backed up)")
+        tprefix = tree_prefixes.get(s.session_id, "")
+        print(f"  #{s.index:<3} {s.folder:<20} {truncate(tprefix + s.title, 44):<44}  [{'; '.join(note_parts)}]")
+
+    if auto_count:
+        print(
+            f"\nNote: {auto_count} nested child session(s) were automatically included with their parent(s) "
+            "(pass --no-children to remove only selected, or -x <#> to exclude specific branches)."
+        )
+    print_tree_split_notes(selected, src_by_id, ws)
 
     if args.dry_run:
         print("\nDry run complete — no files were modified.")
@@ -1272,7 +1664,12 @@ def add_selection_args(p: argparse.ArgumentParser) -> None:
         "-x",
         "--exclude",
         action="append",
-        help="Exclude specific session numbers/ranges/IDs (repeatable, e.g. -x 2 -x 5-7).",
+        help="Exclude specific session numbers/ranges/IDs (and their nested children unless --no-children).",
+    )
+    p.add_argument(
+        "--no-children",
+        action="store_true",
+        help="Do not automatically include nested child/forked sessions of selected parents.",
     )
 
 
@@ -1319,7 +1716,8 @@ def build_parser() -> argparse.ArgumentParser:
         formatter_class=fmt,
         help="List sessions in a workspace (newest first).",
         description=(
-            "List Claude Desktop local Code sessions in a workspace, sorted newest first.\n"
+            "List Claude Desktop local Code sessions in a workspace, grouped as a tree\n"
+            "with newest activity first (pass --flat for a purely chronological list).\n"
             "The displayed '#' index is the canonical number used by move/copy/to-org/remove,\n"
             "even when filtered with -q, -f, or --archived."
         ),
@@ -1339,6 +1737,7 @@ def build_parser() -> argparse.ArgumentParser:
     p_ls.add_argument("--no-archived", action="store_true", help="Hide archived sessions.")
     p_ls.add_argument("--ids", action="store_true", help="Show full local_*.json filenames.")
     p_ls.add_argument("--time", action="store_true", help="Show HH:MM timestamps in addition to dates.")
+    p_ls.add_argument("--flat", action="store_true", help="Show a flat chronological list instead of nesting child sessions.")
     p_ls.add_argument("--check-transcripts", action="store_true", help="Verify ~/.claude/projects .jsonl transcripts exist.")
     p_ls.add_argument("--json", action="store_true", help="Output JSON.")
     p_ls.set_defaults(func=cmd_ls)
@@ -1352,7 +1751,7 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Show whether Claude Desktop is running, list all configured workspaces with\n"
             "active/archived counts, flag any unconfigured UUID folders on disk, and highlight\n"
-            "any sessions currently duplicated across multiple workspaces."
+            "duplicate sessions or split conversation trees across workspaces."
         ),
     )
     p_status.set_defaults(func=cmd_status)
@@ -1365,8 +1764,10 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Shortcut for 'move personal org' (or 'copy personal org' with --copy).\n"
             "Moves selected local_*.json metadata from 'personal' to 'org', updates\n"
-            "archived-sessions.idx, and saves a reversible undo backup. Shared transcripts\n"
-            "in ~/.claude/projects/ are never modified. Requires Claude Desktop to be quit\n"
+            "archived-sessions.idx, and saves a reversible undo backup. Selecting a parent\n"
+            "automatically includes its nested child/forked sessions (pass --no-children to\n"
+            "opt out, or -x to exclude specific branches). Shared transcripts in\n"
+            "~/.claude/projects/ are never modified. Requires Claude Desktop to be quit\n"
             "(unless --dry-run is used)."
         ),
         epilog=(
@@ -1389,8 +1790,10 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Shortcut for 'move org personal' (or 'copy org personal' with --copy).\n"
             "Moves selected local_*.json metadata from 'org' back to 'personal', updates\n"
-            "archived-sessions.idx, and saves a reversible undo backup. Shared transcripts\n"
-            "in ~/.claude/projects/ are never modified. Requires Claude Desktop to be quit\n"
+            "archived-sessions.idx, and saves a reversible undo backup. Selecting a parent\n"
+            "automatically includes its nested child/forked sessions (pass --no-children to\n"
+            "opt out, or -x to exclude specific branches). Shared transcripts in\n"
+            "~/.claude/projects/ are never modified. Requires Claude Desktop to be quit\n"
             "(unless --dry-run is used)."
         ),
         epilog=(
@@ -1414,8 +1817,10 @@ def build_parser() -> argparse.ArgumentParser:
         description=(
             "Move selected session metadata (local_*.json) from any configured source\n"
             "workspace to any destination workspace. Works with any alias in config.json.\n"
-            "Backs up originals for undo, skips if destination is newer (unless --overwrite),\n"
-            "and never touches shared ~/.claude/projects/ transcripts."
+            "Selecting a parent automatically includes its nested child/forked sessions\n"
+            "(pass --no-children to opt out, or -x to exclude specific branches). Backs up\n"
+            "originals for undo, skips if destination is newer (unless --overwrite), and\n"
+            "never touches shared ~/.claude/projects/ transcripts."
         ),
         epilog=(
             "Examples:\n"
@@ -1437,9 +1842,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Copy sessions from one workspace to another.",
         description=(
             "Copy selected session metadata (local_*.json) from source to destination,\n"
-            "leaving the session visible in both sidebars. Both copies share the same\n"
-            "underlying transcript in ~/.claude/projects/. Use 'sync' later if you continue\n"
-            "working in one workspace and want the other sidebar's metadata updated.\n"
+            "leaving the session visible in both sidebars. Selecting a parent automatically\n"
+            "includes its nested child/forked sessions (pass --no-children to opt out, or -x\n"
+            "to exclude specific branches). Both copies share the same underlying transcript\n"
+            "in ~/.claude/projects/. Use 'sync' later if you continue working in one workspace\n"
+            "and want the other sidebar's metadata updated.\n"
             "Note: never delete a copied session in the Claude Desktop UI (use 'remove')."
         ),
         epilog=(
@@ -1476,7 +1883,12 @@ def build_parser() -> argparse.ArgumentParser:
     )
     p_sync.add_argument("--from", dest="source", help="Force source workspace direction (must pair with --to).")
     p_sync.add_argument("--to", dest="dest", help="Force destination workspace direction (must pair with --from).")
-    p_sync.add_argument("-m", "--match", help="Only sync shared sessions matching this text.")
+    p_sync.add_argument("-m", "--match", help="Only sync shared sessions matching this text (and their shared children).")
+    p_sync.add_argument(
+        "--no-children",
+        action="store_true",
+        help="When used with --match, do not automatically include shared child sessions of matched parents.",
+    )
     add_mutation_args(p_sync)
     p_sync.set_defaults(func=cmd_sync)
 
@@ -1488,9 +1900,11 @@ def build_parser() -> argparse.ArgumentParser:
         help="Safely remove sessions from a workspace sidebar (backed up).",
         description=(
             "Safely remove selected local_*.json metadata files from one workspace sidebar\n"
-            "by moving them into a reversible backup snapshot. Unlike deleting inside the\n"
-            "Claude Desktop UI, this NEVER touches the shared ~/.claude/projects/*.jsonl\n"
-            "transcripts or copies in other workspaces."
+            "by moving them into a reversible backup snapshot. Selecting a parent automatically\n"
+            "includes its nested child/forked sessions (pass --no-children to opt out, or -x\n"
+            "to exclude specific branches). Unlike deleting inside the Claude Desktop UI, this\n"
+            "NEVER touches the shared ~/.claude/projects/*.jsonl transcripts or copies in\n"
+            "other workspaces."
         ),
         epilog=(
             "Examples:\n"

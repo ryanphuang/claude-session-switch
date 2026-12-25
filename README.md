@@ -17,7 +17,16 @@ Claude Desktop stores local Code sessions in two places on macOS:
 2. **Conversation transcripts (shared globally across accounts):**
    `~/.claude/projects/<encoded-cwd>/<cliSessionId>.jsonl`
 
-Because the `.jsonl` transcripts are already shared globally on your machine, switching a session between accounts only requires moving or copying its `local_*.json` metadata file (and keeping `archived-sessions.idx` in sync).
+Because the `.jsonl` transcripts (and shared `side-session-notes/`) are already shared globally on your machine, switching a session between accounts only requires moving or copying its `local_*.json` metadata file (and keeping `archived-sessions.idx` in sync).
+
+### Nested / Child Conversations
+
+Claude Desktop represents spawned side-sessions and forked conversations as separate `local_*.json` files linked to their parent via `spawnedFrom.sessionId` and `forkedFromSessionId`. The CLI is tree-aware:
+
+- **`ls` displays nested conversations as an indented tree** under their parent, with child/nested counts and `[fork]` tags (pass `--flat` for a purely chronological list).
+- **`move`, `copy`, `to-org`, `to-personal`, and `remove` cascade to nested children by default:** selecting a parent automatically includes all of its descendants (children, grandchildren, etc.) so conversation trees stay intact—and `restore latest` undoes the entire tree atomically.
+- **Opt out or exclude branches:** pass `--no-children` to operate only on the explicitly selected session(s), or use `-x <N>` to exclude a specific child branch.
+- **Split-tree detection:** `ls` and `status` highlight any child session whose parent lives in a different workspace (`[parent in <ws>]` / `Split conversation trees`).
 
 > [!WARNING]
 > **Do not delete a copied session inside the Claude Desktop UI.**
@@ -111,8 +120,8 @@ Run `./switch_sessions.py <command> -h` for detailed help and examples on any su
 
 | Command | Description |
 |---|---|
-| `./switch_sessions.py ls [workspace\|all]` | List sessions newest-first with canonical numbers (`-f` folder, `-q` search, `-n` limit, `--ids`, `--time`, `--check-transcripts`, `--json`) |
-| `./switch_sessions.py status` | Show Claude Desktop running status, workspace counts, unconfigured UUID folders, and duplicate sessions |
+| `./switch_sessions.py ls [workspace\|all]` | List sessions newest-first as a tree with canonical numbers (`-f` folder, `-q` search, `-n` limit, `--flat`, `--ids`, `--time`, `--check-transcripts`, `--json`) |
+| `./switch_sessions.py status` | Show Claude Desktop running status, workspace counts, unconfigured UUID folders, duplicate sessions, and split conversation trees |
 | `./switch_sessions.py move <from> <to> [selectors...]` | Move sessions between any two workspace aliases in `config.json` (alias: `mv`) |
 | `./switch_sessions.py copy <from> <to> [selectors...]` | Copy sessions between any two workspace aliases in `config.json` (alias: `cp`) |
 | `./switch_sessions.py to-org [selectors...]` | Shortcut for `move personal org` (pass `--copy` to copy instead) |
@@ -133,12 +142,14 @@ All `move`, `copy`, `to-org`, `to-personal`, and `remove` commands support:
 - **Numbers & ranges:** `1`, `1,3,5`, `1-4` (always match the canonical `#` shown by `ls`, even when filtered)
 - **UUID prefixes or filenames:** `a1b2c3d4` or `local_a1b2c3d4-...json`
 - **Filters:** `-m/--match "launch plan"`, `-f/--folder my-app`, `-a/--all`
-- **Exclusions:** `-x/--exclude 2 -x 5-7`
+- **Exclusions:** `-x/--exclude 2 -x 5-7` (also excludes descendants of an excluded parent unless `--no-children` is passed)
+- **Nested children:** automatically included when selecting a parent; pass `--no-children` to disable cascading
 
 ### Common Flags
 
 - `-n, --dry-run` — Preview changes without modifying any files (works even while Claude Desktop is open)
 - `-y, --yes` — Skip the confirmation prompt
+- `--no-children` — Do not automatically include nested child/forked sessions of selected parents
 - `--overwrite` — Allow overwriting a newer or identical destination copy
 - `--strip-remote-mcp` — Clear `remoteMcpServersConfig` in the destination JSON if an org-only remote MCP connector causes errors in another account
 - `--force` — Override the running-Claude check (not recommended)
