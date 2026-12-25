@@ -204,6 +204,12 @@ All `move`, `copy`, `to-org`, `to-personal`, and `remove` commands support:
 4. **Newer-version protection:** Never overwrites a newer destination copy unless `--overwrite` is explicitly passed.
 5. **Automatic undo snapshots:** Every `move`, `copy`, `sync`, and `remove` saves a timestamped snapshot with a `manifest.json` under `~/.claude-session-switch-backups/`. Run `./switch_sessions.py restore latest` to undo cleanly.
 
+## Known Behavior
+
+> [!NOTE]
+> **"Claude can't use thinking from another organization" when resuming a moved or copied session:**
+> This notice is expected and harmless. Anthropic's [Preserved Thinking](https://platform.claude.com/docs/en/build-with-claude/preserved-thinking) cryptographically binds earlier thinking blocks to the organization that generated them, so Claude skips reusing those old thinking blocks in the new organization (without deleting them from the `.jsonl` file). Your full conversation, tool calls, and edits remain intact and the session continues normally—just with a one-time extra token/latency cost on the next turn as Claude re-reads the context and generates fresh thinking. Moving the session back to its original organization restores access to the original thinking blocks.
+
 ## Running Tests
 
 ```bash
